@@ -24,8 +24,8 @@ var slowtimerValue = 1500;
 var fasttimerValue = 200;
 var timer;
 
-// Debug logging (enabled for troubleshooting)
-var loggingOn = true;
+// Enable debug logging when troubleshooting
+var loggingOn = false;
 
 // Native messaging for Ctrl+Tab interception
 var nativePort = null;
@@ -35,7 +35,11 @@ var nativeHostConnected = false;
 var tabThumbnails = {}; // Map of tabId -> base64 thumbnail data
 var tabThumbnailOrder = []; // Track order for LRU eviction
 var MAX_THUMBNAILS = 20; // Limit memory usage - keep only 20 most recent thumbnails
-var lastActiveTabId = null; // Track the last active tab for thumbnail capture
+var MAX_THUMBNAIL_CHARS = 1024 * 1024; // At most 2 MiB of UTF-16 image strings
+var thumbnailTimer;
+var thumbnailCaptureInFlight = false;
+var thumbnailGeneration = 0;
+var lastThumbnailCapture = 0;
 
 var log = function(str) {
 	if(loggingOn) {
@@ -275,7 +279,6 @@ chrome.tabs.onActivated.addListener(function(activeInfo){
 	// Note: By the time this fires, the new tab is already visible
 	// So we capture the NEW tab's thumbnail (the one we just switched to)
 	// This ensures each tab's thumbnail is captured while it's visible
-	lastActiveTabId = activeInfo.tabId;
 
 	if(!slowSwitchOngoing && !fastSwitchOngoing && !nativeSwitchOngoing) {
 		var index = mru.indexOf(activeInfo.tabId);
@@ -290,9 +293,7 @@ chrome.tabs.onActivated.addListener(function(activeInfo){
 		}
 		
 		// Capture thumbnail of the tab we just switched TO (after a brief delay for render)
-		setTimeout(function() {
-			captureThumbnail(activeInfo.tabId, activeInfo.windowId);
-		}, 300);
+		scheduleThumbnailCapture(activeInfo.tabId, activeInfo.windowId);
 	}
 });
 
@@ -300,9 +301,7 @@ chrome.tabs.onActivated.addListener(function(activeInfo){
 chrome.tabs.onUpdated.addListener(function(tabId, changeInfo, tab) {
 	if (changeInfo.status === 'complete' && tab.active) {
 		// Page finished loading, capture a fresh thumbnail after a short delay
-		setTimeout(function() {
-			captureThumbnail(tabId, tab.windowId);
-		}, 500);
+		scheduleThumbnailCapture(tabId, tab.windowId);
 	}
 });
 
@@ -380,11 +379,9 @@ var initialize = function() {
 	if(!initialized) {
 		initialized = true;
 		chrome.windows.getAll({populate:true},function(windows){
-			windows.forEach(function(window){
-				window.tabs.forEach(function(tab){
-					mru.unshift(tab.id);
-				});
-			});
+			mru = windows.flatMap(window => window.tabs)
+				.sort((a, b) => (b.lastAccessed || 0) - (a.lastAccessed || 0))
+				.map(tab => tab.id);
 			log("MRU after init: "+mru);
 		});
 	}
@@ -398,55 +395,66 @@ var printMRUSimple = function() {
 // Thumbnail Capture for Visual Tab Switcher
 // ============================================
 
-var captureThumbnail = function(tabId, windowId) {
-	// First check if the tab still exists and is in a valid state
-	chrome.tabs.get(tabId, function(tab) {
-		if (chrome.runtime.lastError || !tab) {
-			log("Cannot capture thumbnail - tab doesn't exist: " + tabId);
-			return;
-		}
-		
-		// Skip chrome:// and other restricted URLs
-		if (tab.url && (tab.url.startsWith('chrome://') || 
-		                tab.url.startsWith('chrome-extension://') ||
-		                tab.url.startsWith('devtools://') ||
-		                tab.url.startsWith('edge://') ||
-		                tab.url.startsWith('about:'))) {
-			log("Skipping thumbnail capture for restricted URL: " + tab.url);
-			return;
-		}
+// Coalesce activation/loading bursts and stay below Chrome's capture quota.
+var scheduleThumbnailCapture = function(tabId, windowId) {
+	clearTimeout(thumbnailTimer);
+	var generation = ++thumbnailGeneration;
+	thumbnailTimer = setTimeout(function() {
+		captureThumbnail(tabId, windowId, generation);
+	}, Math.max(500, 1000 - (Date.now() - lastThumbnailCapture)));
+};
 
-		// Capture the visible tab as a low-quality JPEG
-		chrome.tabs.captureVisibleTab(windowId, {
-			format: 'jpeg',
-			quality: 40  // Lower quality for smaller size and memory
-		}, function(dataUrl) {
-			if (chrome.runtime.lastError) {
-				log("Failed to capture thumbnail: " + chrome.runtime.lastError.message);
-				return;
-			}
-			if (dataUrl) {
-				// Update LRU order
-				var existingIndex = tabThumbnailOrder.indexOf(tabId);
-				if (existingIndex !== -1) {
-					tabThumbnailOrder.splice(existingIndex, 1);
-				}
-				tabThumbnailOrder.unshift(tabId); // Add to front (most recent)
-				
-				// Store thumbnail
-				tabThumbnails[tabId] = dataUrl;
-				
-				// Evict old thumbnails if over limit
-				while (tabThumbnailOrder.length > MAX_THUMBNAILS) {
-					var oldestTabId = tabThumbnailOrder.pop();
-					delete tabThumbnails[oldestTabId];
-					log("Evicted old thumbnail for tab " + oldestTabId);
-				}
-				
-				log("Captured thumbnail for tab " + tabId + " (total: " + tabThumbnailOrder.length + ")");
-			}
-		});
-	});
+var captureThumbnail = async function(tabId, windowId, generation = thumbnailGeneration) {
+	if (thumbnailCaptureInFlight) {
+		scheduleThumbnailCapture(tabId, windowId);
+		return;
+	}
+	thumbnailCaptureInFlight = true;
+	var bitmap;
+	var canvas;
+	try {
+		var tab = await chrome.tabs.get(tabId);
+		var win = await chrome.windows.get(windowId);
+		if (generation !== thumbnailGeneration || !tab.active || tab.windowId !== windowId ||
+			!win.focused || win.state === 'minimized' || !/^https?:/.test(tab.url || '')) return;
+
+		lastThumbnailCapture = Date.now();
+		var dataUrl = await chrome.tabs.captureVisibleTab(windowId, { format: 'jpeg', quality: 40 });
+		var blob = await (await fetch(dataUrl)).blob();
+		bitmap = await createImageBitmap(blob);
+		dataUrl = null;
+		blob = null;
+		var scale = Math.min(1, 440 / Math.max(bitmap.width, bitmap.height));
+		canvas = new OffscreenCanvas(Math.max(1, Math.round(bitmap.width * scale)),
+			Math.max(1, Math.round(bitmap.height * scale)));
+		canvas.getContext('2d').drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+		bitmap.close();
+		bitmap = null;
+		var thumbnail = await canvas.convertToBlob({ type: 'image/jpeg', quality: 0.6 });
+		var bytes = new Uint8Array(await thumbnail.arrayBuffer());
+		var encoded = 'data:image/jpeg;base64,' + btoa(Array.from(bytes, byte => String.fromCharCode(byte)).join(''));
+
+		// A tab may switch, navigate, or close while capture/encoding is in flight.
+		var current = await chrome.tabs.get(tabId);
+		if (generation !== thumbnailGeneration || !current.active || current.url !== tab.url ||
+			current.windowId !== windowId) return;
+		var existingIndex = tabThumbnailOrder.indexOf(tabId);
+		if (existingIndex !== -1) tabThumbnailOrder.splice(existingIndex, 1);
+		tabThumbnailOrder.unshift(tabId);
+		tabThumbnails[tabId] = encoded;
+		var totalChars = Object.values(tabThumbnails).reduce((sum, value) => sum + value.length, 0);
+		while (tabThumbnailOrder.length > MAX_THUMBNAILS || totalChars > MAX_THUMBNAIL_CHARS) {
+			var oldest = tabThumbnailOrder.pop();
+			totalChars -= tabThumbnails[oldest].length;
+			delete tabThumbnails[oldest];
+		}
+	} catch (error) {
+		log('Thumbnail capture failed: ' + error.message);
+	} finally {
+		if (bitmap) bitmap.close();
+		if (canvas) { canvas.width = 1; canvas.height = 1; }
+		thumbnailCaptureInFlight = false;
+	}
 };
 
 // Capture thumbnail of the current active tab (for initial capture)
@@ -454,38 +462,9 @@ var captureCurrentTabThumbnail = function() {
 	chrome.tabs.query({active: true, currentWindow: true}, function(tabs) {
 		if (tabs && tabs.length > 0) {
 			var tab = tabs[0];
-			lastActiveTabId = tab.id;
-			captureThumbnail(tab.id, tab.windowId);
+			scheduleThumbnailCapture(tab.id, tab.windowId);
 		}
 	});
-};
-
-// Get tab data for the visual switcher (includes thumbnails, titles, favicons)
-// Uses filteredMru when in a native switch session, otherwise uses full mru
-var getTabDataForSwitcher = async function() {
-	var tabData = [];
-	// Use filtered MRU during native switch, otherwise full MRU
-	var mruToUse = nativeSwitchOngoing ? filteredMru : mru;
-	
-	for (var i = 0; i < mruToUse.length; i++) {
-		var tabId = mruToUse[i];
-		try {
-			var tab = await chrome.tabs.get(tabId);
-			if (tab) {
-				tabData.push({
-					id: tab.id,
-					title: tab.title || 'Untitled',
-					favIconUrl: tab.favIconUrl || '',
-					thumbnail: tabThumbnails[tabId] || null,
-					url: tab.url || ''
-				});
-			}
-		} catch (e) {
-			log("Error getting tab data for tab " + tabId + ": " + e.message);
-		}
-	}
-	
-	return tabData;
 };
 
 // ============================================
@@ -547,8 +526,8 @@ var connectNativeHost = function() {
 				log("Native host is ready, registering browser: " + browserBundleId);
 				// Register this extension with its browser's bundle ID
 				sendToNativeHost({ action: "register", bundleId: browserBundleId, extensionVersion: EXTENSION_VERSION });
-			} else if (message.action === "registered") {
-				log("Successfully registered with native host for browser: " + message.bundleId);
+			} else if (message.action === "registered" || message.action === "shortcuts_changed") {
+				log("Received native shortcut configuration");
 				if (message.shortcuts) {
 					chrome.storage.local.set({ shortcuts: message.shortcuts });
 				}
@@ -562,13 +541,15 @@ var connectNativeHost = function() {
 					pingTimeout = null;
 				}
 			} else if (message.action === "cycle_next") {
-				handleNativeCycle(1, message.show_ui, message.current_window_only);
+				queueNativeSwitch(() => handleNativeCycle(1, message.current_window_only, message.max_tabs));
 			} else if (message.action === "cycle_prev") {
-				handleNativeCycle(-1, message.show_ui, message.current_window_only);
-			} else if (message.action === "request_show_ui") {
-				handleRequestShowUI(message.current_window_only);
+				queueNativeSwitch(() => handleNativeCycle(-1, message.current_window_only, message.max_tabs));
+			} else if (message.action === "select_tab") {
+				queueNativeSwitch(() => handleNativeSelection(message.tabId));
+			} else if (message.action === "cancel_switch") {
+				queueNativeSwitch(handleNativeCancelSwitch);
 			} else if (message.action === "end_switch") {
-				handleNativeEndSwitch();
+				queueNativeSwitch(handleNativeEndSwitch);
 			} else if (message.action === "copy_url") {
 				handleCopyUrl();
 			} else if (message.action === "error_no_accessibility") {
@@ -610,42 +591,21 @@ var sendToNativeHost = function(message) {
 	}
 };
 
-// Track if UI has been shown during current switch
-var uiShownDuringSwitch = false;
+// Keep key presses, hover selections, and release ordered while browser queries run.
+var nativeSwitchQueue = Promise.resolve();
+function queueNativeSwitch(action) {
+	nativeSwitchQueue = nativeSwitchQueue.then(action).catch(function(error) {
+		sendToNativeHost({ action: "hide_switcher" });
+		nativeSwitchOngoing = false;
+		filteredMru = [];
+		log("Native switch failed: " + error.message);
+	});
+	return nativeSwitchQueue;
+}
 
-// Window-filtered MRU list (only tabs from current window)
 var filteredMru = [];
-var currentWindowOnly = false;
-
-// Get filtered MRU based on current window setting
-var getFilteredMru = async function() {
-	if (!currentWindowOnly) {
-		return mru;
-	}
-	
-	// Get the current window
-	try {
-		var currentWindow = await chrome.windows.getCurrent();
-		var currentWindowId = currentWindow.id;
-		
-		// Filter MRU to only include tabs from current window
-		var filtered = [];
-		for (var i = 0; i < mru.length; i++) {
-			try {
-				var tab = await chrome.tabs.get(mru[i]);
-				if (tab && tab.windowId === currentWindowId) {
-					filtered.push(mru[i]);
-				}
-			} catch (e) {
-				// Tab may have been closed
-			}
-		}
-		return filtered.length > 0 ? filtered : mru; // Fallback to all tabs if window has only 1 tab
-	} catch (e) {
-		log("Error filtering MRU by window: " + e.message);
-		return mru;
-	}
-};
+var nativeSwitchWindowId = null;
+var nativeSwitchFocusVersion = 0;
 
 // Check if any window from this profile is currently focused
 // This is critical for multi-profile support - only the focused profile should respond
@@ -671,139 +631,76 @@ var isThisProfileFocused = async function() {
 	}
 };
 
-// Handle cycle in either direction
-// direction: 1 for next, -1 for prev
-// showUI: whether to show the visual switcher
-var handleNativeCycle = async function(direction, showUI, windowOnly) {
-	log("TabSwitch::NATIVE_CYCLE direction=" + direction + " showUI=" + showUI + " currentWindowOnly=" + windowOnly);
-	
-	// CRITICAL: Check if this profile's window is focused before responding
-	// This prevents multiple profiles from all responding to the same Ctrl+Tab
-	// Check on EVERY command, not just when starting
-	var isFocused = await isThisProfileFocused();
-	if (!isFocused) {
-		log("TabSwitch::Ignoring cycle - this profile is not focused");
-		// If we were in a switch but lost focus, end it
-		if (nativeSwitchOngoing) {
-			log("TabSwitch::Lost focus mid-switch, ending");
-			nativeSwitchOngoing = false;
-			uiShownDuringSwitch = false;
-			filteredMru = [];
-			currentWindowOnly = false;
-		}
-		return;
-	}
-	
+// Query metadata once at the start; subsequent cycling only changes the selection.
+var handleNativeCycle = async function(direction, windowOnly, maxTabs = 6) {
 	if (!nativeSwitchOngoing) {
-		// Start a new native switch
+		var focusVersion = nativeSwitchFocusVersion;
+		var windows = await chrome.windows.getAll({populate: true, windowTypes: ['normal']});
+		if (focusVersion !== nativeSwitchFocusVersion) return;
+		var focusedWindow = windows.find(win => win.focused);
+		if (!focusedWindow) return;
+
+		var tabs = (windowOnly === false ? windows : [focusedWindow]).flatMap(win => win.tabs);
+		var tabsById = new Map(tabs.map(tab => [tab.id, tab]));
+		var activeTab = focusedWindow.tabs.find(tab => tab.active);
+		// Include newly created tabs even if their MRU event has not arrived yet.
+		var orderedIds = [...new Set([activeTab?.id, ...mru, ...tabs.map(tab => tab.id)])];
+		filteredMru = orderedIds.filter(id => tabsById.has(id)).slice(0, Number.isInteger(maxTabs) ? Math.min(10, Math.max(2, maxTabs)) : 6);
+		if (!filteredMru.length) return;
+
 		nativeSwitchOngoing = true;
-		intSwitchCount = 0;
-		uiShownDuringSwitch = false;
-		currentWindowOnly = windowOnly !== false; // Default to true (current window only)
-		filteredMru = await getFilteredMru();
-		log("TabSwitch::Using " + (currentWindowOnly ? "current window" : "all windows") + ", filteredMru length: " + filteredMru.length);
-	}
-	
-	if (filteredMru.length === 0) {
-		log("TabSwitch::No tabs in filtered MRU");
-		return;
-	}
-	
-	// Move selection - but DON'T switch yet
-	if (direction > 0) {
-		intSwitchCount = (intSwitchCount + 1) % filteredMru.length;
-	} else {
-		if (intSwitchCount == 0) {
-			intSwitchCount = filteredMru.length - 1;
-		} else {
-			intSwitchCount = intSwitchCount - 1;
-		}
-	}
-	lastIntSwitchIndex = intSwitchCount;
-	
-	// Show UI if requested and not already shown
-	if (showUI && !uiShownDuringSwitch) {
-		uiShownDuringSwitch = true;
-		var tabData = await getTabDataForSwitcher();
+		nativeSwitchWindowId = focusedWindow.id;
+		intSwitchCount = (direction + filteredMru.length) % filteredMru.length;
+		lastIntSwitchIndex = intSwitchCount;
 		sendToNativeHost({
 			action: "show_switcher",
-			tabs: tabData,
+			tabs: filteredMru.map(id => {
+				var tab = tabsById.get(id);
+				return { id, title: tab.title || 'Untitled', favIconUrl: tab.favIconUrl || '',
+					thumbnail: tabThumbnails[id] || null, url: tab.url || '' };
+			}),
 			selectedIndex: intSwitchCount
 		});
-	} else if (uiShownDuringSwitch) {
-		// UI already shown - just update selection
-		sendToNativeHost({
-			action: "update_selection",
-			selectedIndex: intSwitchCount
-		});
+		return;
 	}
-	// If showUI is false and UI hasn't been shown, do nothing visual
+
+	intSwitchCount = (intSwitchCount + direction + filteredMru.length) % filteredMru.length;
+	lastIntSwitchIndex = intSwitchCount;
+	sendToNativeHost({ action: "update_selection", selectedIndex: intSwitchCount });
 };
 
-// Handle request to show UI (from delay timer)
-// windowOnly parameter is passed for consistency but filteredMru should already be set
-var handleRequestShowUI = async function(windowOnly) {
-	log("TabSwitch::REQUEST_SHOW_UI windowOnly=" + windowOnly);
-	
-	// Double-check we're still the focused profile before showing UI
-	var isFocused = await isThisProfileFocused();
-	if (!isFocused) {
-		log("TabSwitch::Ignoring show UI request - this profile is not focused");
-		return;
-	}
-	
-	if (nativeSwitchOngoing && !uiShownDuringSwitch) {
-		uiShownDuringSwitch = true;
-		var tabData = await getTabDataForSwitcher();
-		sendToNativeHost({
-			action: "show_switcher",
-			tabs: tabData,
-			selectedIndex: intSwitchCount
-		});
-	}
+var handleNativeSelection = function(tabId) {
+	if (!nativeSwitchOngoing) return;
+	var index = filteredMru.indexOf(tabId);
+	if (index === -1) return;
+	intSwitchCount = lastIntSwitchIndex = index;
+	sendToNativeHost({ action: "update_selection", selectedIndex: index });
+};
+
+var handleNativeCancelSwitch = function() {
+	if (!nativeSwitchOngoing) return;
+	sendToNativeHost({ action: "hide_switcher" });
+	nativeSwitchOngoing = false;
+	filteredMru = [];
+	nativeSwitchWindowId = null;
 };
 
 var handleNativeEndSwitch = async function() {
-	log("TabSwitch::NATIVE_END_SWITCH, switching to index: " + lastIntSwitchIndex);
-	
-	// Only handle end switch if we were the one doing the switch
-	// Check if this profile is focused OR if we had started a switch
-	if (nativeSwitchOngoing) {
-		// Tell native host to hide the switcher (if it was shown)
-		if (uiShownDuringSwitch) {
-			sendToNativeHost({
-				action: "hide_switcher"
-			});
-		}
-		uiShownDuringSwitch = false;
-		
-		// Double-check we're still the focused profile before activating tabs
-		var isFocused = await isThisProfileFocused();
-		if (!isFocused) {
-			log("TabSwitch::Ignoring end switch - this profile is no longer focused");
-			nativeSwitchOngoing = false;
-			filteredMru = [];
-			currentWindowOnly = false;
-			return;
-		}
-		
-		// NOW actually switch to the selected tab (use filteredMru which was set during this switch)
-		var tabIdToActivate = filteredMru[lastIntSwitchIndex];
-		if (tabIdToActivate) {
-			chrome.tabs.get(tabIdToActivate, function(tab) {
-				if (tab) {
-					chrome.windows.update(tab.windowId, {"focused": true});
-					chrome.tabs.update(tabIdToActivate, {active: true, highlighted: true});
-				}
-			});
-		}
-		
-		// End the switch and update MRU
-		endSwitch();
-		
-		// Reset filtered state
-		filteredMru = [];
-		currentWindowOnly = false;
+	if (!nativeSwitchOngoing) return;
+	var tabId = filteredMru[lastIntSwitchIndex];
+	sendToNativeHost({ action: "hide_switcher" });
+	nativeSwitchOngoing = false;
+	filteredMru = [];
+	if (!await isThisProfileFocused()) return;
+
+	// The selected tab may have closed while the switcher was open.
+	try {
+		var tab = await chrome.tabs.get(tabId);
+		await chrome.windows.update(tab.windowId, {focused: true});
+		await chrome.tabs.update(tabId, {active: true, highlighted: true});
+		putExistingTabToTop(tabId);
+	} catch (error) {
+		log("Selected tab is no longer available: " + error.message);
 	}
 };
 
@@ -845,6 +742,13 @@ connectNativeHost();
 // Reconnect native host when this profile's window gains focus
 // This fixes the issue where the service worker goes dormant when the profile is in the background
 chrome.windows.onFocusChanged.addListener(function(windowId) {
+	nativeSwitchFocusVersion++;
+	if (nativeSwitchOngoing && windowId !== nativeSwitchWindowId) {
+		sendToNativeHost({ action: "hide_switcher" });
+		nativeSwitchOngoing = false;
+		filteredMru = [];
+	}
+
 	if (windowId !== chrome.windows.WINDOW_ID_NONE) {
 		log("Window focus changed to: " + windowId);
 		// Check if the native host connection is still alive
