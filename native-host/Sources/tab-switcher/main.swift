@@ -5,6 +5,7 @@ import Carbon.HIToolbox
 import ApplicationServices
 import Sparkle
 import UserNotifications
+import ImageIO
 
 let APP_VERSION = "3.7.5"
 let CWS_EXTENSION_ID = "pbpgegamabjlnegmfcjelciaenfkmfoo"
@@ -1293,6 +1294,68 @@ struct TabInfo: Identifiable {
     let url: String
 }
 
+// MARK: - Switcher Layout
+
+/// Card arrangement for a given tab count. Up to 5 tabs sit in one row; from 6 on, cards split
+/// into two rows with the extra card on top (6 → 3+3, 7 → 4+3, 8 → 4+4, 9 → 5+4, …).
+/// Cards shrink proportionally when a row would be wider than the space available.
+struct SwitcherLayout: Equatable {
+    static let baseCardWidth: CGFloat = 220
+    static let baseCardHeight: CGFloat = 146
+    static let spacing: CGFloat = 12
+    static let padding: CGFloat = 16
+    static let minScale: CGFloat = 0.6
+    
+    static let empty = SwitcherLayout(rowSizes: [], cardWidth: baseCardWidth, cardHeight: baseCardHeight)
+    
+    let rowSizes: [Int]
+    let cardWidth: CGFloat
+    let cardHeight: CGFloat
+    
+    static func compute(tabCount: Int, maxWidth: CGFloat) -> SwitcherLayout {
+        guard tabCount > 0 else { return .empty }
+        let rows: [Int]
+        if tabCount >= 6 {
+            let top = (tabCount + 1) / 2
+            rows = [top, tabCount - top]
+        } else {
+            rows = [tabCount]
+        }
+        let columns = rows.max() ?? 1
+        let available = maxWidth - padding * 2 - CGFloat(columns - 1) * spacing
+        let scale = min(1, max(minScale, available / (CGFloat(columns) * baseCardWidth)))
+        return SwitcherLayout(
+            rowSizes: rows,
+            cardWidth: floor(baseCardWidth * scale),
+            cardHeight: floor(baseCardHeight * scale)
+        )
+    }
+    
+    var columns: Int { rowSizes.max() ?? 0 }
+    
+    var contentWidth: CGFloat {
+        guard columns > 0 else { return 0 }
+        return CGFloat(columns) * cardWidth + CGFloat(columns - 1) * Self.spacing + Self.padding * 2
+    }
+    
+    var contentHeight: CGFloat {
+        let rows = rowSizes.filter { $0 > 0 }.count
+        guard rows > 0 else { return 0 }
+        return CGFloat(rows) * cardHeight + CGFloat(rows - 1) * Self.spacing + Self.padding * 2
+    }
+    
+    /// Tab index range of each row, in reading order (left to right, top to bottom).
+    var rowRanges: [Range<Int>] {
+        var ranges: [Range<Int>] = []
+        var start = 0
+        for size in rowSizes {
+            ranges.append(start..<(start + size))
+            start += size
+        }
+        return ranges
+    }
+}
+
 // MARK: - Tab Switcher State
 
 class TabSwitcherState: ObservableObject {
@@ -1301,9 +1364,19 @@ class TabSwitcherState: ObservableObject {
     @Published var isVisible = false
     @Published var tabs: [TabInfo] = []
     @Published var selectedIndex: Int = 0
+    @Published var layout: SwitcherLayout = .empty
+    
+    /// Set when the selection was changed by hovering, so the view skips auto-scroll.
+    /// Scrolling under a stationary cursor would re-trigger hover on a different card.
+    var selectionChangedByHover = false
+    /// Cursor position when the switcher appeared. Hover is ignored until the cursor moves,
+    /// so a card that happens to sit under the cursor isn't selected by accident.
+    private var mouseLocationAtShow: NSPoint = .zero
     
     func showSwitcher(tabs: [TabInfo], selectedIndex: Int) {
         DispatchQueue.main.async {
+            self.mouseLocationAtShow = NSEvent.mouseLocation
+            self.selectionChangedByHover = false
             self.tabs = tabs
             self.selectedIndex = selectedIndex
             self.isVisible = true
@@ -1312,13 +1385,32 @@ class TabSwitcherState: ObservableObject {
     
     func updateSelection(index: Int) {
         DispatchQueue.main.async {
+            self.selectionChangedByHover = false
             self.selectedIndex = index
         }
+    }
+    
+    /// Called from a tab card's hover tracker (main thread). Selects the hovered card and
+    /// tells the extension, so releasing the modifier switches to that tab.
+    func hoverSelect(index: Int) {
+        guard isVisible, index >= 0, index < tabs.count else { return }
+        let location = NSEvent.mouseLocation
+        if abs(location.x - mouseLocationAtShow.x) < 2 && abs(location.y - mouseLocationAtShow.y) < 2 {
+            return
+        }
+        guard index != selectedIndex else { return }
+        selectionChangedByHover = true
+        selectedIndex = index
+        debugLog("Hover selected index \(index)")
+        sendMessage(["action": "select_tab", "tabId": tabs[index].id])
     }
     
     func hideSwitcher() {
         DispatchQueue.main.async {
             self.isVisible = false
+            self.tabs = []
+            self.selectedIndex = 0
+            self.layout = .empty
         }
     }
 }
@@ -1433,9 +1525,9 @@ class ToastWindow: NSPanel {
 struct TabCardView: View {
     let tab: TabInfo
     let isSelected: Bool
+    var cardWidth: CGFloat = SwitcherLayout.baseCardWidth
+    var cardHeight: CGFloat = SwitcherLayout.baseCardHeight
     let cornerRadius: CGFloat = 10
-    let cardWidth: CGFloat = 220
-    let cardHeight: CGFloat = 146
     
     var body: some View {
         ZStack(alignment: .top) {
@@ -1526,7 +1618,8 @@ struct AsyncFaviconView: View {
         guard !url.isEmpty, let faviconURL = URL(string: url) else { return }
         
         URLSession.shared.dataTask(with: faviconURL) { data, _, _ in
-            if let data = data, let loadedImage = NSImage(data: data) {
+            if let data = data,
+               let loadedImage = downsampleImage(data, maxPixelSize: 72) ?? NSImage(data: data) {
                 DispatchQueue.main.async {
                     self.image = loadedImage
                 }
@@ -1535,30 +1628,90 @@ struct AsyncFaviconView: View {
     }
 }
 
+// MARK: - Hover Tracking
+
+/// Reports when the cursor is over a view. Uses an AppKit tracking area with `.activeAlways`
+/// because the switcher panel never becomes key and the app is never active, which makes
+/// SwiftUI's `.onHover` unreliable here.
+final class HoverTrackingNSView: NSView {
+    var onHover: (() -> Void)?
+    private var trackingArea: NSTrackingArea?
+    
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingArea {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: .zero,
+            options: [.mouseEnteredAndExited, .mouseMoved, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingArea = area
+    }
+    
+    override func mouseEntered(with event: NSEvent) { onHover?() }
+    override func mouseMoved(with event: NSEvent) { onHover?() }
+    
+    // Only observes the cursor; never intercepts clicks.
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+struct HoverTrackingView: NSViewRepresentable {
+    let onHover: () -> Void
+    
+    func makeNSView(context: Context) -> HoverTrackingNSView {
+        let view = HoverTrackingNSView()
+        view.onHover = onHover
+        return view
+    }
+    
+    func updateNSView(_ nsView: HoverTrackingNSView, context: Context) {
+        nsView.onHover = onHover
+    }
+}
+
 // MARK: - Tab Switcher View
 
 struct TabSwitcherView: View {
     @ObservedObject var state = TabSwitcherState.shared
-    let padding: CGFloat = 16
-    let cardWidth: CGFloat = 220
-    let cardSpacing: CGFloat = 12
     
     var body: some View {
         if state.isVisible && !state.tabs.isEmpty {
+            let layout = state.layout
+            let validIndices = 0..<state.tabs.count
             ScrollViewReader { proxy in
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: cardSpacing) {
-                        ForEach(Array(state.tabs.enumerated()), id: \.element.id) { index, tab in
-                            TabCardView(
-                                tab: tab,
-                                isSelected: index == state.selectedIndex
-                            )
-                            .id(index)
+                    VStack(spacing: SwitcherLayout.spacing) {
+                        ForEach(Array(layout.rowRanges.enumerated()), id: \.offset) { _, range in
+                            HStack(spacing: SwitcherLayout.spacing) {
+                                // Clamp in case the layout briefly lags behind a tab list change
+                                ForEach(range.clamped(to: validIndices), id: \.self) { index in
+                                    TabCardView(
+                                        tab: state.tabs[index],
+                                        isSelected: index == state.selectedIndex,
+                                        cardWidth: layout.cardWidth,
+                                        cardHeight: layout.cardHeight
+                                    )
+                                    .overlay(
+                                        HoverTrackingView { state.hoverSelect(index: index) }
+                                    )
+                                    .id(index)
+                                }
+                            }
                         }
                     }
-                    .padding(padding)
+                    .padding(SwitcherLayout.padding)
                 }
                 .onChange(of: state.selectedIndex) {
+                    // Hover-driven changes happen under the cursor already; scrolling would
+                    // move a different card under it and fight the user.
+                    if state.selectionChangedByHover {
+                        state.selectionChangedByHover = false
+                        return
+                    }
                     withAnimation(.easeOut(duration: 0.1)) {
                         proxy.scrollTo(state.selectedIndex, anchor: .center)
                     }
@@ -1598,6 +1751,87 @@ struct VisualEffectView: NSViewRepresentable {
 
 // MARK: - Get Browser Window Frame
 
+/// The display that anchors the global coordinate space. Its origin is (0, 0) in AppKit
+/// coordinates and its top edge is y = 0 in WindowServer and Accessibility coordinates.
+func primaryScreen() -> NSScreen? {
+    return NSScreen.screens.first(where: { $0.frame.origin == .zero }) ?? NSScreen.screens.first
+}
+
+/// Flip a top-left-origin global rect (Accessibility or WindowServer) to AppKit's
+/// bottom-left-origin space. Both spaces are anchored to the primary display, so the flip is
+/// always around that display's top edge, whichever display the window is on. NSScreen.main
+/// must not be used here: with no key window it follows whichever display the user is active
+/// on, which placed the switcher a full screen height away when the browser sat on a display
+/// above the primary one.
+func flipToAppKit(topLeftOrigin: CGPoint, size: CGSize, desktopTop: CGFloat) -> NSRect {
+    return NSRect(x: topLeftOrigin.x, y: desktopTop - topLeftOrigin.y - size.height,
+                  width: size.width, height: size.height)
+}
+
+/// The window the user is actually typing into, via Accessibility.
+///
+/// This is not the same as the frontmost window in WindowServer's z-order. With a browser
+/// window open on more than one display, that list keeps the window on the display holding the
+/// menu bar ahead of the focused one, so choosing by z-order opened the switcher on the wrong
+/// display whenever the focused window was somewhere else.
+func focusedBrowserWindowFrame(pid: pid_t, desktopTop: CGFloat) -> NSRect? {
+    let appElement = AXUIElementCreateApplication(pid)
+    // Bound the round trip. The browser is busy handling the keystroke we just intercepted, and
+    // a slow reply must not hold up the switcher; the caller falls back to WindowServer data.
+    AXUIElementSetMessagingTimeout(appElement, 0.2)
+
+    var windowRef: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &windowRef) == .success,
+          let focusedWindow = windowRef else {
+        debugLog("No Accessibility focused window for pid \(pid)")
+        return nil
+    }
+
+    var positionRef: CFTypeRef?
+    var sizeRef: CFTypeRef?
+    let window = focusedWindow as! AXUIElement
+    guard AXUIElementCopyAttributeValue(window, kAXPositionAttribute as CFString, &positionRef) == .success,
+          AXUIElementCopyAttributeValue(window, kAXSizeAttribute as CFString, &sizeRef) == .success,
+          let positionValue = positionRef,
+          let sizeValue = sizeRef else {
+        debugLog("Could not read the focused window's position or size")
+        return nil
+    }
+
+    var position = CGPoint.zero
+    var size = CGSize.zero
+    guard AXValueGetValue(positionValue as! AXValue, .cgPoint, &position),
+          AXValueGetValue(sizeValue as! AXValue, .cgSize, &size),
+          size.width > 100, size.height > 100 else {
+        debugLog("Focused window has no usable geometry")
+        return nil
+    }
+
+    return flipToAppKit(topLeftOrigin: position, size: size, desktopTop: desktopTop)
+}
+
+/// The frontmost browser window in WindowServer's z-order. Used only when Accessibility
+/// declines or times out, since it cannot tell which window has focus.
+func frontmostBrowserWindowFrame(pid: pid_t, desktopTop: CGFloat) -> NSRect? {
+    guard let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+        debugLog("Could not read the window list")
+        return nil
+    }
+
+    // The list is front to back, so the first match is the frontmost window of that process.
+    for window in windows {
+        guard window[kCGWindowOwnerPID as String] as? pid_t == pid,
+              window[kCGWindowLayer as String] as? Int == 0,
+              let bounds = window[kCGWindowBounds as String] as? [String: Any],
+              let frame = CGRect(dictionaryRepresentation: bounds as CFDictionary),
+              frame.width > 100, frame.height > 100 else { continue }
+        return flipToAppKit(topLeftOrigin: frame.origin, size: frame.size, desktopTop: desktopTop)
+    }
+
+    debugLog("No browser window found in the window list")
+    return nil
+}
+
 func getBrowserWindowFrame() -> NSRect? {
     // First check if a supported browser is the frontmost app
     guard let frontApp = NSWorkspace.shared.frontmostApplication,
@@ -1606,79 +1840,42 @@ func getBrowserWindowFrame() -> NSRect? {
         debugLog("No supported browser is frontmost")
         return nil
     }
-    
-    // Get Chrome's windows using Accessibility API
-    let appElement = AXUIElementCreateApplication(frontApp.processIdentifier)
-    
-    // Try to get the focused window first
-    var focusedWindowRef: CFTypeRef?
-    if AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &focusedWindowRef) == .success,
-       let focusedWindow = focusedWindowRef {
-        if let frame = getWindowFrame(focusedWindow as! AXUIElement) {
-            return frame
-        }
-    }
-    
-    // Fall back to first window in the list
-    var windowsRef: CFTypeRef?
-    guard AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &windowsRef) == .success,
-          let windows = windowsRef as? [AXUIElement],
-          let frontWindow = windows.first else {
-        debugLog("Could not get Chrome windows")
+    guard let desktopTop = primaryScreen()?.frame.maxY else {
+        debugLog("No primary screen")
         return nil
     }
-    
-    return getWindowFrame(frontWindow)
+
+    if let frame = focusedBrowserWindowFrame(pid: frontApp.processIdentifier, desktopTop: desktopTop) {
+        debugLog("Browser window (focused): \(frame)")
+        return frame
+    }
+
+    if let frame = frontmostBrowserWindowFrame(pid: frontApp.processIdentifier, desktopTop: desktopTop) {
+        debugLog("Browser window (frontmost, Accessibility unavailable): \(frame)")
+        return frame
+    }
+
+    return nil
 }
 
-func getWindowFrame(_ window: AXUIElement) -> NSRect? {
-    var positionRef: CFTypeRef?
-    var sizeRef: CFTypeRef?
-    
-    guard AXUIElementCopyAttributeValue(window, kAXPositionAttribute as CFString, &positionRef) == .success,
-          AXUIElementCopyAttributeValue(window, kAXSizeAttribute as CFString, &sizeRef) == .success,
-          let posVal = positionRef,
-          let sizeVal = sizeRef else {
-        debugLog("Could not get window position/size")
-        return nil
+/// The screen containing the centre of `rect`, else the screen it overlaps most, else nil.
+func screenContaining(_ rect: NSRect) -> NSScreen? {
+    let center = NSPoint(x: rect.midX, y: rect.midY)
+    if let screen = NSScreen.screens.first(where: { $0.frame.contains(center) }) {
+        return screen
     }
-    
-    var position = CGPoint.zero
-    var size = CGSize.zero
-    
-    guard AXValueGetValue(posVal as! AXValue, .cgPoint, &position),
-          AXValueGetValue(sizeVal as! AXValue, .cgSize, &size) else {
-        debugLog("Could not extract position/size values")
-        return nil
+    func overlap(_ screen: NSScreen) -> CGFloat {
+        let i = screen.frame.intersection(rect)
+        return i.isNull ? 0 : i.width * i.height
     }
-    
-    // Sanity check - window should have reasonable size
-    guard size.width > 100 && size.height > 100 else {
-        debugLog("Window size too small: \(size)")
-        return nil
-    }
-    
-    // Convert from top-left origin (Accessibility) to bottom-left origin (NSWindow)
-    // Need to find which screen the window is on
-    var screenHeight: CGFloat = 0
-    for screen in NSScreen.screens {
-        if screen.frame.contains(CGPoint(x: position.x + size.width/2, y: position.y + size.height/2)) ||
-           screen.frame.contains(position) {
-            screenHeight = screen.frame.maxY
-            break
-        }
-    }
-    
-    // If we couldn't find the screen, use main screen
-    if screenHeight == 0 {
-        screenHeight = NSScreen.main?.frame.maxY ?? 0
-    }
-    
-    let convertedY = screenHeight - position.y - size.height
-    
-    debugLog("Chrome window: pos=(\(position.x), \(position.y)) size=\(size) convertedY=\(convertedY)")
-    
-    return NSRect(x: position.x, y: convertedY, width: size.width, height: size.height)
+    return NSScreen.screens.max { overlap($0) < overlap($1) }
+}
+
+/// Clamp a window origin so the span [origin, origin + length] stays inside `range`. If the span
+/// is longer than the range, the lower edge wins.
+func clampOrigin(_ origin: CGFloat, length: CGFloat, within range: ClosedRange<CGFloat>) -> CGFloat {
+    let maxOrigin = max(range.lowerBound, range.upperBound - length)
+    return min(max(origin, range.lowerBound), maxOrigin)
 }
 
 // MARK: - Floating Window
@@ -1698,6 +1895,7 @@ class TabSwitcherWindow: NSPanel {
         self.hasShadow = true
         self.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         self.isMovableByWindowBackground = false
+        self.acceptsMouseMovedEvents = true // needed for hover tracking on cards
         
         let hostingView = NSHostingView(rootView: TabSwitcherView())
         self.contentView = hostingView
@@ -1728,15 +1926,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // Setup macOS system notifications for background update checking
         BackgroundUpdateChecker.shared.setupNotifications()
         
-        // Create the floating window for tab switching UI
-        window = TabSwitcherWindow()
-        toastWindow = ToastWindow()
-        debugLog("Window created")
+        // Floating windows are created on first use. Every profile runs a helper, but only
+        // the one owning the focused browser ever shows a switcher.
 
         // Observe toast visibility
         toastCancellable = ToastManager.shared.$isVisible.sink { [weak self] isVisible in
             DispatchQueue.main.async {
                 if isVisible {
+                    if self?.toastWindow == nil { self?.toastWindow = ToastWindow() }
                     let toastWidth: CGFloat = 290
                     let toastHeight: CGFloat = 54
                     let bottomMargin: CGFloat = 20
@@ -1756,6 +1953,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     self?.toastWindow?.orderFront(nil)
                 } else {
                     self?.toastWindow?.orderOut(nil)
+                    self?.toastWindow = nil
                 }
             }
         }
@@ -1805,25 +2003,22 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             debugLog("Visibility changed to: \(isVisible)")
             DispatchQueue.main.async {
                 if isVisible {
+                    let startedAt = DispatchTime.now().uptimeNanoseconds
                     debugLog("Showing window with \(TabSwitcherState.shared.tabs.count) tabs")
                     
                     let tabCount = TabSwitcherState.shared.tabs.count
                     guard tabCount > 0 else { return }
-                    
-                    let cardWidth: CGFloat = 220
-                    let cardSpacing: CGFloat = 12
-                    let padding: CGFloat = 16
-                    let cardHeight: CGFloat = 146
-                    
-                    // Calculate content width
-                    let contentWidth = CGFloat(tabCount) * cardWidth + CGFloat(max(0, tabCount - 1)) * cardSpacing + padding * 2
-                    let height: CGFloat = cardHeight + padding * 2
+                    // Kept alive after the first switch: rebuilding the panel and its SwiftUI
+                    // hosting view sits directly on the path between the keypress and the first
+                    // frame. The previews are released on hide instead, which is where the
+                    // memory actually was.
+                    if self?.window == nil { self?.window = TabSwitcherWindow() }
                     
                     // Get browser window frame
                     let chromeFrame = getBrowserWindowFrame()
                     
-                    // Always get main screen as fallback
-                    guard let mainScreen = NSScreen.main else { return }
+                    // Fallback when the browser frame is unavailable: the display the user is on
+                    guard let fallbackScreen = NSScreen.main ?? NSScreen.screens.first else { return }
                     
                     // Use browser frame if available and valid, otherwise use screen
                     let targetFrame: NSRect
@@ -1833,13 +2028,17 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                         targetFrame = frame
                         debugLog("Using browser window frame: \(frame)")
                     } else {
-                        targetFrame = mainScreen.visibleFrame
+                        targetFrame = fallbackScreen.visibleFrame
                         debugLog("Falling back to screen frame: \(targetFrame)")
                     }
                     
-                    // Calculate width - fit within target, with max limit
+                    // Lay out cards (rows + size) to fit within target, with max limit
                     let maxWidth = min(targetFrame.width - 40, 1200) // 20px margin on each side
-                    let width = min(contentWidth, maxWidth)
+                    let layout = SwitcherLayout.compute(tabCount: tabCount, maxWidth: maxWidth)
+                    TabSwitcherState.shared.layout = layout
+                    let width = min(layout.contentWidth, maxWidth)
+                    let height = layout.contentHeight
+                    debugLog("Layout rows=\(layout.rowSizes) card=\(layout.cardWidth)x\(layout.cardHeight)")
                     
                     self?.window?.setContentSize(NSSize(width: width, height: height))
                     
@@ -1847,13 +2046,17 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     let x = targetFrame.origin.x + (targetFrame.width - width) / 2
                     let y = targetFrame.origin.y + (targetFrame.height - height) / 2 + targetFrame.height * 0.08 // Slightly above center
                     
-                    // Ensure position is valid
-                    let finalX = max(0, x)
-                    let finalY = max(0, y)
+                    // Keep the switcher on the display the browser window is on. Displays left of
+                    // or below the primary one have negative coordinates, so clamping to 0 would
+                    // drag the switcher onto the primary display.
+                    let bounds = (screenContaining(targetFrame) ?? fallbackScreen).visibleFrame
+                    let finalX = clampOrigin(x, length: width, within: bounds.minX...bounds.maxX)
+                    let finalY = clampOrigin(y, length: height, within: bounds.minY...bounds.maxY)
                     
                     self?.window?.setFrameOrigin(NSPoint(x: finalX, y: finalY))
                     self?.window?.orderFront(nil)
-                    debugLog("Window positioned at (\(finalX), \(finalY)) with size \(width)x\(height)")
+                    let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - startedAt) / 1_000_000
+                    debugLog("Window positioned at (\(finalX), \(finalY)) with size \(width)x\(height) in \(elapsedMs) ms")
                 } else {
                     debugLog("Hiding window")
                     self?.window?.orderOut(nil)
@@ -1979,6 +2182,9 @@ func debugLog(_ message: String) {
 
 // MARK: - Native Messaging Protocol
 
+// Serializes stdout writes so messages sent from different threads can't interleave
+let sendMessageLock = NSLock()
+
 func sendMessage(_ dict: [String: Any]) {
     guard let jsonData = try? JSONSerialization.data(withJSONObject: dict, options: []) else {
         debugLog("Failed to serialize message")
@@ -1988,18 +2194,25 @@ func sendMessage(_ dict: [String: Any]) {
     var length = UInt32(jsonData.count).littleEndian
     let lengthData = Data(bytes: &length, count: 4)
     
+    sendMessageLock.lock()
     FileHandle.standardOutput.write(lengthData)
     FileHandle.standardOutput.write(jsonData)
+    sendMessageLock.unlock()
 }
 
 func sendAction(_ action: String) {
     sendMessage(["action": action])
 }
 
+// Set once stdin reaches EOF, which is the browser closing the connection. A message that
+// simply fails to parse must not be mistaken for this.
+var stdinClosed = false
+
 func readMessage() -> [String: Any]? {
     let lengthData = FileHandle.standardInput.readData(ofLength: 4)
     guard lengthData.count == 4 else { 
         // Connection closed (EOF) - extension disconnected
+        stdinClosed = true
         debugLog("Connection closed (EOF on stdin) - extension disconnected, exiting...")
         // Exit the app when the extension disconnects
         // This is critical for multi-profile support - prevents orphan processes
@@ -2111,6 +2324,21 @@ func handleMessage(_ message: [String: Any]) {
     }
 }
 
+/// Decode `data` straight to a thumbnail no larger than `maxPixelSize`, so the full-size
+/// image is never materialised.
+func downsampleImage(_ data: Data, maxPixelSize: Int) -> NSImage? {
+    guard let source = CGImageSourceCreateWithData(data as CFData, [
+        kCGImageSourceShouldCache: false
+    ] as CFDictionary),
+    let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+        kCGImageSourceCreateThumbnailFromImageAlways: true,
+        kCGImageSourceCreateThumbnailWithTransform: true,
+        kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+        kCGImageSourceShouldCacheImmediately: true
+    ] as CFDictionary) else { return nil }
+    return NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height))
+}
+
 func parseTabInfo(_ dict: [String: Any]) -> TabInfo? {
     guard let id = dict["id"] as? Int,
           let title = dict["title"] as? String else {
@@ -2125,7 +2353,12 @@ func parseTabInfo(_ dict: [String: Any]) -> TabInfo? {
        !thumbnailData.isEmpty,
        let dataUrl = thumbnailData.components(separatedBy: ",").last,
        let imageData = Data(base64Encoded: dataUrl) {
-        thumbnail = NSImage(data: imageData)
+        // Cards are at most 220 points wide, so a Retina-sized preview is enough. Decoding
+        // the full 4K screenshot is what made the helper retain hundreds of MB of surfaces.
+        // Deliberately no NSImage(data:) fallback here: previews are always JPEG, and falling
+        // back would reintroduce the full-size decode this avoids. A card without a preview
+        // still renders its title and favicon.
+        thumbnail = downsampleImage(imageData, maxPixelSize: 440)
     }
     
     return TabInfo(id: id, title: title, favIconUrl: favIconUrl, thumbnail: thumbnail, url: url)
@@ -2286,8 +2519,6 @@ func detectParentBrowser() -> (String, pid_t)? {
     debugLog("Could not detect parent browser after walking tree")
     return nil
 }
-var showUITimer: DispatchWorkItem? = nil
-let showUIDelay: Double = 0.15 // 150ms delay before showing UI
 
 // Lock file for event tap coordination - only one native host should have the event tap
 let eventTapLockFile = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".tabswitcher_eventtap.lock")
@@ -2358,6 +2589,7 @@ func cleanupEventTapLock() {
 // Distributed notification names for IPC between native hosts
 let ctrlTabNotificationName = "com.tabswitcher.ctrlTab"
 let ctrlReleaseNotificationName = "com.tabswitcher.ctrlRelease"
+let ctrlCancelNotificationName = "com.tabswitcher.ctrlCancel"
 let leaderResignedNotificationName = "com.tabswitcher.leaderResigned"
 let showConfigNotificationName = "com.tabswitcher.showConfig"
 let copyUrlNotificationName = "com.tabswitcher.copyUrl"
@@ -2405,21 +2637,20 @@ func setupNotificationListener() {
         sendAction("end_switch")
     }
     
-    center.addObserver(forName: NSNotification.Name("com.tabswitcher.requestShowUI"), object: nil, queue: .main) { notification in
-        guard let userInfo = notification.userInfo,
-              let combineWindows = userInfo["combineWindows"] as? Bool else {
-            return
-        }
-        
+    center.addObserver(forName: NSNotification.Name(ctrlCancelNotificationName), object: nil, queue: .main) { notification in
         // Only respond if this is for our browser
-        if let targetBrowser = userInfo["targetBrowser"] as? String {
+        if let userInfo = notification.userInfo,
+           let targetBrowser = userInfo["targetBrowser"] as? String {
             guard let myBrowser = ownerBrowserBundleId, myBrowser == targetBrowser else {
                 return
             }
         }
         
-        debugLog("Received request-show-ui notification")
-        sendMessage(["action": "request_show_ui", "current_window_only": !combineWindows])
+        debugLog("Received ctrl-cancel notification")
+        // Hide our panel right away so Esc feels instant and still works if the extension
+        // predates cancel_switch; the extension's own hide_switcher is then a no-op.
+        TabSwitcherState.shared.hideSwitcher()
+        sendAction("cancel_switch")
     }
     
     // Listen for leader resignation - try to become the new leader
@@ -2506,7 +2737,11 @@ func setupNotificationListener() {
     // Periodic check for dead leader (backup in case leader crashes without notification)
     // Only do this for non-leaders that were launched via native messaging
     if !isEventTapLeader {
-        Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { _ in
+        let recoveryTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { timer in
+            if isEventTapLeader {
+                timer.invalidate()
+                return
+            }
             // Check if the current leader is still alive
             if FileManager.default.fileExists(atPath: eventTapLockFile.path) {
                 if let contents = try? String(contentsOf: eventTapLockFile, encoding: .utf8),
@@ -2533,6 +2768,9 @@ func setupNotificationListener() {
                 }
             }
         }
+        // This only backs up the resignation notification, so let the system batch it with
+        // other timers rather than waking the process on the exact second.
+        recoveryTimer.tolerance = 1.0
     }
 }
 
@@ -2584,16 +2822,19 @@ func postCtrlReleaseNotification() {
     )
 }
 
-func postRequestShowUINotification(combineWindows: Bool) {
+// Esc was pressed while the switch modifier was held: the extension should dismiss the
+// switcher and leave the current tab alone.
+func postCtrlCancelNotification() {
     guard let frontmostBrowser = getFrontmostBrowserBundleId() else { return }
     
     let center = DistributedNotificationCenter.default()
     center.postNotificationName(
-        NSNotification.Name("com.tabswitcher.requestShowUI"),
+        NSNotification.Name(ctrlCancelNotificationName),
         object: nil,
-        userInfo: ["combineWindows": combineWindows, "targetBrowser": frontmostBrowser],
+        userInfo: ["targetBrowser": frontmostBrowser],
         deliverImmediately: true
     )
+    debugLog("Posted ctrl-cancel notification for browser: \(frontmostBrowser)")
 }
 
 func postCopyUrlNotification() {
@@ -2620,9 +2861,8 @@ func eventTapCallback(
     
     // Handle tap disabled
     if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-        if let refcon = refcon {
-            let tapRef = Unmanaged<AnyObject>.fromOpaque(refcon).takeUnretainedValue() as! CFMachPort
-            CGEvent.tapEnable(tap: tapRef, enable: true)
+        if let tap = keyboardEventTap {
+            CGEvent.tapEnable(tap: tap, enable: true)
         }
         return Unmanaged.passRetained(event)
     }
@@ -2656,8 +2896,6 @@ func eventTapCallback(
 
         // Detect switch modifier release
         if switchModifierIsPressed && !modifierNowPressed && switchInProgress {
-            showUITimer?.cancel()
-            showUITimer = nil
             postCtrlReleaseNotification()
             switchInProgress = false
             tabPressCount = 0
@@ -2669,6 +2907,16 @@ func eventTapCallback(
 
     // Handle key down events
     if type == .keyDown {
+        // Esc while the switch modifier is still held: cancel the switch without changing tabs.
+        // switchInProgress is cleared here, so the eventual modifier release posts nothing.
+        if switchInProgress && keyCode == Int64(kVK_Escape) && flags.contains(switchModFlag) {
+            debugLog("Escape pressed during switch - cancelling")
+            postCtrlCancelNotification()
+            switchInProgress = false
+            tabPressCount = 0
+            return nil
+        }
+
         // Check for tab-switch shortcut (Shift excluded from base match — it toggles direction)
         let baseMods = tabSwitchModifiers & modifierMask & ~CGEventFlags.maskShift.rawValue
         let currentBase = currentMods & ~CGEventFlags.maskShift.rawValue
@@ -2685,19 +2933,10 @@ func eventTapCallback(
 
             debugLog("Broadcasting tab switch: direction=\(direction), tabPressCount=\(tabPressCount)")
 
-            if tabPressCount == 1 {
-                postCtrlTabNotification(direction: direction, showUI: false, combineWindows: combineWindows)
-                showUITimer?.cancel()
-                let timer = DispatchWorkItem {
-                    postRequestShowUINotification(combineWindows: combineWindows)
-                }
-                showUITimer = timer
-                DispatchQueue.main.asyncAfter(deadline: .now() + showUIDelay, execute: timer)
-            } else {
-                showUITimer?.cancel()
-                showUITimer = nil
-                postCtrlTabNotification(direction: direction, showUI: true, combineWindows: combineWindows)
-            }
+            // showUI stays true for every press. An extension that predates this change reads
+            // the flag and shows the switcher on the first press instead of waiting for a
+            // request that no longer comes.
+            postCtrlTabNotification(direction: direction, showUI: true, combineWindows: combineWindows)
 
             return nil
         }
@@ -2716,6 +2955,8 @@ func eventTapCallback(
 
 // MARK: - Setup Event Tap
 
+var keyboardEventTap: CFMachPort?
+
 func setupEventTap() -> Bool {
     let eventMask: CGEventMask = (1 << CGEventType.keyDown.rawValue) |
                                   (1 << CGEventType.flagsChanged.rawValue)
@@ -2732,6 +2973,10 @@ func setupEventTap() -> Bool {
         return false
     }
     
+    // The callback is a C function pointer and can only reach globals, so the port has to be
+    // stored here for the .tapDisabledByTimeout branch to re-enable it.
+    keyboardEventTap = eventTap
+
     let runLoopSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, eventTap, 0)
     CFRunLoopAddSource(CFRunLoopGetMain(), runLoopSource, .commonModes)
     CGEvent.tapEnable(tap: eventTap, enable: true)
@@ -2744,14 +2989,21 @@ func setupEventTap() -> Bool {
 func startMessageReader() {
     debugLog("Starting message reader thread")
     DispatchQueue.global(qos: .userInitiated).async {
-        while true {
-            if let message = readMessage() {
-                handleMessage(message)
-            } else {
-                // Short sleep to prevent busy waiting
-                Thread.sleep(forTimeInterval: 0.01)
+        // This block lives for the whole connection, so temporaries created while decoding a
+        // message would otherwise be held until it returns, which is never. Draining a pool
+        // per message is what stops image and Foundation temporaries accumulating.
+        while !stdinClosed {
+            autoreleasepool {
+                if let message = readMessage() {
+                    handleMessage(message)
+                } else if !stdinClosed {
+                    // A message that could not be parsed, not a closed pipe. Skip it; only EOF
+                    // ends the loop, and readMessage terminates the app in that case.
+                    Thread.sleep(forTimeInterval: 0.01)
+                }
             }
         }
+        debugLog("Message reader stopped: the browser closed the connection")
     }
 }
 
