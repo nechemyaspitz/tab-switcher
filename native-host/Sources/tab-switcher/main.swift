@@ -2702,6 +2702,24 @@ func eventTapCallback(
             return nil
         }
 
+        // Arrow keys while the switch modifier is held: ← / ↑ = previous, → / ↓ = next
+        if switchInProgress && switchModifierIsPressed {
+            let arrowDirection: String?
+            switch Int(keyCode) {
+            case kVK_LeftArrow, kVK_UpArrow: arrowDirection = "cycle_prev"
+            case kVK_RightArrow, kVK_DownArrow: arrowDirection = "cycle_next"
+            default: arrowDirection = nil
+            }
+            if let direction = arrowDirection {
+                showUITimer?.cancel()
+                showUITimer = nil
+                tabPressCount += 1
+                debugLog("Arrow key tab switch: direction=\(direction)")
+                postCtrlTabNotification(direction: direction, showUI: true, combineWindows: false)
+                return nil
+            }
+        }
+
         // Check for copy-URL shortcut
         let copyMods = copyUrlModifiers & modifierMask
         if keyCode == copyUrlKeyCode && currentMods == copyMods {
